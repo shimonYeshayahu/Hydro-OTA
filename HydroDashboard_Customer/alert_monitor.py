@@ -25,6 +25,7 @@ from firebase_admin import credentials, db, messaging
 COOLDOWN_SECONDS = 3600           # התראה זהה לא תישלח שוב במשך שעה
 COOLDOWN_EMAIL_WARNING = 7200     # מייל Warning לא יישלח שוב תוך שעתיים
 COOLDOWN_EMAIL_CRITICAL = 1800    # מייל Critical לא יישלח שוב תוך 30 דקות
+MAX_ALERT_EMAILS_PER_DAY = 3      # v25.88: תקרה יומית — מצב שנמשך לא שולח מייל ללא הגבלה
 OFFLINE_THRESHOLD_SEC = 30 * 60   # 30 דקות בלי lastUpdate = offline
 SUSTAINED_OUT_OF_RANGE_SEC = 3600 # שעה רצופה של חריגה לפני התראה (לא נבדק כאן – מוערך לפי לוג ה-RTDB realtime; MVP: מיידי)
 WATER_LOW_PCT = 15                # התראה כשהמפלס נופל מתחת לאחוז זה
@@ -103,8 +104,13 @@ def mark_sent(uid: str, mac: str, alert_type: str):
     db.reference(path).update({"last_sent": now_ts()})
 
 
-def push_to_user(tokens, title: str, body: str, alert_type: str, severity: str, mac: str):
-    """שולח FCM לכל הטוקנים של המשתמש. מסיר טוקנים לא תקפים."""
+def push_to_user(tokens, title: str, body: str, alert_type: str, severity: str, mac: str, uid: str = None):
+    """שולח FCM לכל הטוקנים של המשתמש. מסיר טוקנים לא תקפים (UnregisteredError) מ-RTDB.
+
+    לפני התיקון: התיעוד טען "מסיר טוקנים לא תקפים" אבל זה מעולם לא בוצע בפועל —
+    טוקנים מתים (התקן הוסר / הרשאה בוטלה) הצטברו לנצח, ולפעמים היוו רוב הטוקנים
+    הרשומים (נמצא 2026-07-02: 5 מתוך 6 טוקנים נכשלו על SN-001 באירוע pump_lock אמיתי).
+    """
     if not tokens:
         print(f"  [warn] no tokens for alert {alert_type}")
         return
@@ -125,6 +131,18 @@ def push_to_user(tokens, title: str, body: str, alert_type: str, severity: str, 
     try:
         resp = messaging.send_each_for_multicast(msg)
         print(f"  [send] {alert_type}: success={resp.success_count} fail={resp.failure_count}")
+        if resp.failure_count and uid:
+            for token, single in zip(tokens, resp.responses):
+                if single.success:
+                    continue
+                # UnregisteredError = הטוקן לא תקף יותר לצמיתות (אפליקציה הוסרה /
+                # הרשאה בוטלה). שגיאות אחרות (רשת, quota) הן זמניות — לא מוחקים בגללן.
+                if isinstance(single.exception, messaging.UnregisteredError):
+                    try:
+                        db.reference(f"users/{uid}/fcm_tokens/{token}").delete()
+                        print(f"  [token-pruned] removed dead token for uid={uid}")
+                    except Exception as e:
+                        print(f"  [token-prune-err] {e}")
     except Exception as e:
         print(f"  [send-error] {alert_type}: {e}")
 
@@ -134,8 +152,8 @@ def alert_label(alert_type: str) -> str:
         "pump_lock":          "🔴 משאבה ננעלה",
         "controller_offline": "🔴 בקר Offline",
         "sensor_offline":     "🟠 חיישן לא מגיב",
-        "ph_ec_out":          "🟠 pH/EC חורג מהטווח",
-        "temp_out":           "🟡 טמפרטורה חורגת",
+        "ph_ec_out":          "⚠️ דרוש טיפול",
+        "temp_out":           "⚠️ טמפרטורה מסוכנת",
         "water_low":          "🟠 מפלס מים נמוך",
         "reboot_rate":        "🔁 ריבוטים תכופים",
         "weak_wifi":          "📶 WiFi חלש"
@@ -152,9 +170,13 @@ def can_send_weak_wifi(uid: str, mac: str) -> bool:
 
 
 def can_send_alert_email(mac: str, level: int) -> bool:
-    """בדיקת cooldown למיילי התראה מדורגות (נפרד מ-FCM)."""
-    path = f"controllers/{mac}/alert_email_state/last_sent"
-    last = db.reference(path).get()
+    """cooldown + תקרה יומית למיילי התראה (נפרד מ-FCM). v25.88."""
+    st = db.reference(f"controllers/{mac}/alert_email_state").get() or {}
+    day = now_ts() // 86400
+    # תקרה יומית — "כבר הודענו": מצב שנמשך לא ממשיך לשלוח כל 30 דק' עד אינסוף
+    if st.get("day") == day and int(st.get("count", 0)) >= MAX_ALERT_EMAILS_PER_DAY:
+        return False
+    last = st.get("last_sent")
     if not last:
         return True
     cooldown = COOLDOWN_EMAIL_CRITICAL if level >= 3 else COOLDOWN_EMAIL_WARNING
@@ -162,97 +184,78 @@ def can_send_alert_email(mac: str, level: int) -> bool:
 
 
 def mark_alert_email_sent(mac: str, level: int):
+    st = db.reference(f"controllers/{mac}/alert_email_state").get() or {}
+    day = now_ts() // 86400
+    count = (int(st.get("count", 0)) + 1) if st.get("day") == day else 1
     db.reference(f"controllers/{mac}/alert_email_state").update({
         "last_sent": now_ts(),
-        "last_level": level
+        "last_level": level,
+        "day": day,
+        "count": count
     })
 
 
-def send_tiered_alert_email(to_email: str, mac: str, device_name: str, level: int,
-                            ph=None, ec=None, temp=None,
-                            ph_min=None, ph_max=None, ec_min=None, ec_max=None,
-                            t_min=None, t_max=None,
-                            alert_since_sec=0):
-    """V14.0: שולח מייל התראה מדורג — Warning (level 2) או Critical (level 3)."""
+def send_actionable_alert_email(to_email: str, mac: str, device_name: str,
+                                danger_lines: list, locked: bool, status: dict):
+    """v25.88: מייל התראה רגוע ומעשי. נשלח רק כשיש סכנה אמיתית (קריאה בתחום הנזק)
+    או נעילה קשה שהמערכת לא יכולה לתקן לבד. בלי סירנה, בלי "רמה 3", בלי "הצמחים בסכנה"."""
     if not SENDER_EMAIL or not SENDER_PASSWORD or not to_email:
         return False
 
-    is_critical = level >= 3
-    bg_color = "#dc2626" if is_critical else "#ea580c"
-    emoji = "🚨" if is_critical else "⚠️"
-    level_he = "קריטית" if is_critical else "אזהרה"
-    duration_min = int(alert_since_sec / 60) if alert_since_sec else 0
+    status = status or {}
+    lines = list(danger_lines or [])
+    lock_note = ""
+    if locked:
+        which = []
+        if status.get("ph_pump_locked"):
+            which.append("חומצה (pH)")
+        if status.get("ec_pump_locked"):
+            which.append("דשן (EC)")
+        if status.get("dilution_lock"):
+            which.append("דילול")
+        which_he = " ו-".join(which) if which else "אחת המשאבות"
+        lock_note = f"משאבת {which_he} נעצרה אוטומטית כאמצעי בטיחות ומחכה לבדיקה."
+        if not lines:
+            lines.append(lock_note)
 
-    # בניית תיאור החריגות
-    issues = []
-    if ph is not None and ph_min is not None and ph_max is not None:
-        if ph < ph_min or ph > ph_max:
-            issues.append(f"pH = {ph:.2f} (טווח תקין: {ph_min}-{ph_max})")
-    if ec is not None and ec_min is not None and ec_max is not None:
-        if ec < ec_min or ec > ec_max:
-            issues.append(f"EC = {int(ec)} µS (טווח תקין: {int(ec_min)}-{int(ec_max)})")
-    if temp is not None and t_min is not None and t_max is not None:
-        if temp < t_min or temp > t_max:
-            issues.append(f"טמפרטורה = {temp:.1f}°C (טווח תקין: {t_min}-{t_max})")
-    if not issues:
-        issues.append("חריגה מטווחי היעד")
-
-    issues_html = "".join(f'<li style="margin:6px 0;font-size:15px;">{i}</li>' for i in issues)
-    duration_text = f"<p>משך החריגה: <b>{duration_min} דקות</b></p>" if duration_min > 0 else ""
-
-    critical_box = ""
-    if is_critical:
-        # V25.40: זיהוי דינמי של מה הפעיל את החריגה (במקום טקסט hardcoded)
-        trigger_parts = []
-        for i in issues:
-            if i.startswith("pH"):
-                trigger_parts.append("pH")
-            elif i.startswith("EC"):
-                trigger_parts.append("EC")
-            elif i.startswith("טמפרטורה"):
-                trigger_parts.append("טמפרטורה")
-        trigger_parts = list(dict.fromkeys(trigger_parts))
-        triggers_he = " / ".join(trigger_parts) if trigger_parts else "ערכי המערכת"
-        critical_box = f"""
-        <div style="background:#fef2f2;border-right:4px solid #dc2626;padding:15px;border-radius:8px;margin:20px 0;">
-          <h3 style="margin:0 0 10px 0;color:#991b1b;">⚡ פעולה נדרשת מיידית</h3>
-          <p style="margin:0;color:#7f1d1d;">ערכי {triggers_he} חרגו מסף הנזק. בדוק את המערכת בהקדם — ייתכן נזק לצמחים.</p>
-        </div>"""
+    issues_html = "".join(
+        f'<li style="margin:6px 0;font-size:15px;color:#334155;">{i}</li>' for i in lines)
+    lock_html = (f'<p style="margin:16px 0 0;color:#334155;">{lock_note}</p>'
+                 if (locked and danger_lines) else "")
 
     html = f"""<!DOCTYPE html>
 <html lang="he" dir="rtl"><head><meta charset="UTF-8"></head>
 <body style="font-family:sans-serif;direction:rtl;padding:20px;background:#f3f4f6;">
   <div style="max-width:600px;margin:0 auto;background:white;border-radius:16px;overflow:hidden;box-shadow:0 4px 12px rgba(0,0,0,0.05);">
-    <div style="background:linear-gradient(135deg,{bg_color},{bg_color}dd);color:white;padding:30px;text-align:center;">
-      <div style="font-size:48px;margin-bottom:10px;">{emoji}</div>
-      <h1 style="margin:0;font-size:22px;">התראה {level_he} — {device_name}</h1>
+    <div style="background:#0f766e;color:white;padding:24px 30px;">
+      <h1 style="margin:0;font-size:20px;">דרוש טיפול — {device_name}</h1>
     </div>
-    <div style="padding:30px;line-height:1.8;">
+    <div style="padding:30px;line-height:1.8;color:#334155;">
       <p>שלום,</p>
-      <p>הבקר <b>{device_name}</b> מדווח על <b>חריגה ברמה {level}</b>:</p>
-      <ul style="background:#fef3c7;border-right:4px solid {bg_color};padding:15px 35px;border-radius:8px;list-style:none;">
+      <p>יש משהו שכדאי שתבדוק בבקר <b>{device_name}</b>:</p>
+      <ul style="background:#f8fafc;border-right:4px solid #0f766e;padding:15px 35px;border-radius:8px;list-style:none;margin:16px 0;">
         {issues_html}
       </ul>
-      {duration_text}
-      {critical_box}
+      {lock_html}
       <div style="background:#f0fdfa;border-right:4px solid #059669;padding:15px;border-radius:8px;margin:20px 0;">
-        <h3 style="margin:0 0 10px 0;color:#065f46;">מה לעשות?</h3>
+        <h3 style="margin:0 0 10px 0;color:#065f46;font-size:15px;">מה כדאי לעשות</h3>
         <ol style="margin:0;padding-right:20px;color:#064e3b;">
           <li>פתח את אפליקציית SmartHydro ובדוק את הקריאות בזמן אמת</li>
-          <li>בדוק שמאגרי הדשן/חומצה מלאים</li>
-          <li>אם משאבה נעולה — שחרר דרך האפליקציה</li>
+          <li>ודא שמאגרי הדשן והחומצה מלאים</li>
+          <li>אם משאבה נעולה — שחרר דרך האפליקציה לאחר הבדיקה</li>
         </ol>
       </div>
-      <p style="color:#6b7280;font-size:13px;margin-top:30px;">בקר: {device_name} ({mac})<br>
+      <p style="color:#64748b;font-size:13px;">המערכת ממשיכה לפעול. אם הערכים יחזרו לתחום בעצמם — אין צורך בפעולה.</p>
+      <p style="color:#6b7280;font-size:13px;margin-top:24px;">בקר: {device_name} ({mac})<br>
       שאלות? השב למייל זה או צור קשר ב-WhatsApp: 052-211-4095</p>
     </div>
     <div style="background:#f9fafb;padding:12px;text-align:center;font-size:11px;color:#9ca3af;">
-      התראה אוטומטית • SmartHydro Systems • רמה {level}
+      התראה אוטומטית • SmartHydro Systems
     </div>
   </div>
 </body></html>"""
 
-    subject = f"{emoji} התראה {level_he}: {device_name}"
+    subject = f"דרוש טיפול — {device_name}"
     msg = MIMEMultipart('alternative')
     msg['From'] = SENDER_EMAIL
     msg['To'] = to_email
@@ -264,7 +267,7 @@ def send_tiered_alert_email(to_email: str, mac: str, device_name: str, level: in
         server.login(SENDER_EMAIL, SENDER_PASSWORD)
         server.send_message(msg)
         server.quit()
-        print(f"  [alert-email-ok] {mac} level={level} → {to_email}")
+        print(f"  [alert-email-ok] {mac} → {to_email}")
         return True
     except Exception as e:
         print(f"  [alert-email-err] {mac}: {e}")
@@ -308,7 +311,7 @@ def evaluate_controller(mac: str, cdata: dict):
         if not can_send(uid, mac, alert_type):
             return
         title = f"{alert_label(alert_type)} – {device_name}"
-        push_to_user(tokens, title, body, alert_type, severity, mac)
+        push_to_user(tokens, title, body, alert_type, severity, mac, uid)
         mark_sent(uid, mac, alert_type)
 
     # 1. Pump lock (קריטי)
@@ -328,7 +331,8 @@ def evaluate_controller(mac: str, cdata: dict):
     if faults.get("ph") or faults.get("ec") or faults.get("temp"):
         try_send("sensor_offline", "חיישן Modbus לא מגיב. הנתונים החיים לא אמינים.")
 
-    # 4. pH/EC out of range (מיידי ב-MVP, נשפר ל-sustained בעתיד)
+    # 4. pH/EC — v25.88: push רק על תחום נזק אמיתי (pH<5/>8.5, EC>3000), לא על חריגה
+    # מהיעד הרך שהמערכת מתקנת לבד. עקבי עם המייל וה-PWA (FW-ALERT-SEVERITY-DANGER-BANDS).
     tele = rt.get("telemetry") or {}
     ph = tele.get("pH")
     ec = tele.get("EC")
@@ -336,20 +340,17 @@ def evaluate_controller(mac: str, cdata: dict):
     ph_max = settings.get("ph_max")
     ec_min = settings.get("ec_min")
     ec_max = settings.get("ec_max")
-    if ph is not None and ph_min is not None and ph_max is not None:
-        if ph < ph_min or ph > ph_max:
-            try_send("ph_ec_out", f"pH={ph:.2f} (טווח {ph_min}-{ph_max}). בדוק את האיזון.")
-    if ec is not None and ec_min is not None and ec_max is not None:
-        if ec < ec_min or ec > ec_max:
-            try_send("ph_ec_out", f"EC={int(ec)} µS (טווח {int(ec_min)}-{int(ec_max)}). בדוק את הדשן.")
+    if not faults.get("ph") and isinstance(ph, (int, float)) and 1.0 <= ph <= 13.0 and (ph < 5.0 or ph > 8.5):
+        try_send("ph_ec_out", f"ה-pH ({ph:.2f}) בתחום מסוכן. בדוק את המערכת.")
+    if not faults.get("ec") and isinstance(ec, (int, float)) and ec > 3000:
+        try_send("ph_ec_out", f"ה-EC ({int(ec)} µS) גבוה מהסף הבטוח. בדוק את הדשן.")
 
-    # 5. Temperature
+    # 5. Temperature — v25.88: push רק על תחום מסוכן (<5°C / >38°C).
     temp = tele.get("temperature")
     t_min = settings.get("temp_min")
     t_max = settings.get("temp_max")
-    if temp is not None and t_min is not None and t_max is not None:
-        if temp < t_min or temp > t_max:
-            try_send("temp_out", f"טמפרטורה {temp:.1f}°C (טווח {t_min}-{t_max}).")
+    if not faults.get("temp") and isinstance(temp, (int, float)) and -20 <= temp <= 80 and (temp < 5.0 or temp > 38.0):
+        try_send("temp_out", f"הטמפרטורה ({temp:.1f}°C) בתחום מסוכן. בדוק את המערכת.")
 
     # 6. Water level low (לפי אולטרסוני)
     dist = tele.get("water_distance_cm")
@@ -435,7 +436,7 @@ def evaluate_controller(mac: str, cdata: dict):
                                 f"המלצה: העבר את הראוטר קרוב יותר, או הוסף Mesh / Extender."
                             )
                             title = f"{alert_label('weak_wifi')} – {device_name}"
-                            push_to_user(tokens, title, body, "weak_wifi", "warning", mac)
+                            push_to_user(tokens, title, body, "weak_wifi", "warning", mac, uid)
                             mark_sent(uid, mac, "weak_wifi")
                         else:
                             print(f"  [weak-wifi-skip] {mac}: gated (quiet/pref/cooldown), duration={duration}s")
@@ -448,32 +449,38 @@ def evaluate_controller(mac: str, cdata: dict):
                     except Exception as e:
                         print(f"  [weak-wifi-clear-err] {mac}: {e}")
 
-    # 9. V14.0: Tiered alert email — מייל מדורג לפי alert_level מהקושחה
-    # v2026-06-20: גארד טריות — אם הבקר offline, ה-alert_level הוא זומבי. אל תשלח.
+    # 9. v25.88: ACTIONABLE alert email — נשלח רק על סכנה אמיתית (קריאה בתחום הנזק,
+    # אותם ספים כמו ב-PWA + קושחת FW-ALERT-SEVERITY-DANGER-BANDS) או נעילה קשה. חריגה קלה
+    # ש-alert_level מנפח בקושחה ישנה כבר לא שולחת מייל — המערכת מתקנת, המגמות בדוח היומי/שבועי.
     if controller_stale:
-        fw_alert_level = status.get("alert_level", 0)
         age = (now_ts() - int(last_update)) if last_update else -1
-        print(f"  [tiered-skip] {mac}: controller stale (last_update {age}s ago), alert_level frozen at {fw_alert_level}")
+        print(f"  [alert-email-skip] {mac}: controller stale (last_update {age}s ago) — no email")
     else:
-        fw_alert_level = status.get("alert_level", 0)
-        fw_alert_since = status.get("alert_since", 0)  # שניות מאז תחילת החריגה
-        if isinstance(fw_alert_level, (int, float)) and fw_alert_level >= 2:
-            fw_alert_level = int(fw_alert_level)
-            # Level 3 עוקף quiet hours; Level 2 מכבד
-            if fw_alert_level >= 3 or not in_quiet:
-                owner_email = cdata.get("owner_email") or ""
-                if owner_email and can_send_alert_email(mac, fw_alert_level):
-                    sent = send_tiered_alert_email(
-                        to_email=owner_email, mac=mac, device_name=device_name,
-                        level=fw_alert_level,
-                        ph=ph, ec=ec, temp=temp,
-                        ph_min=ph_min, ph_max=ph_max,
-                        ec_min=ec_min, ec_max=ec_max,
-                        t_min=t_min, t_max=t_max,
-                        alert_since_sec=int(fw_alert_since) if fw_alert_since else 0
-                    )
-                    if sent:
-                        mark_alert_email_sent(mac, fw_alert_level)
+        PH_DANGER_LOW, PH_DANGER_HIGH = 5.0, 8.5
+        EC_DANGER_HIGH = 3000
+        TEMP_DANGER_LOW, TEMP_DANGER_HIGH = 5.0, 38.0
+        danger_lines = []
+        # רק קריאות סבירות (מסננים ערכי-תקלה), אחרת חיישן מת ייראה כמו "סכנה"
+        if not faults.get("ph") and isinstance(ph, (int, float)) and 1.0 <= ph <= 13.0 \
+                and (ph < PH_DANGER_LOW or ph > PH_DANGER_HIGH):
+            danger_lines.append(f"ה-pH ({ph:.2f}) חורג מהתחום הבטוח ({PH_DANGER_LOW:g}–{PH_DANGER_HIGH:g})")
+        if not faults.get("ec") and isinstance(ec, (int, float)) and ec > EC_DANGER_HIGH:
+            danger_lines.append(f"ה-EC ({int(ec)} µS) גבוה מהסף הבטוח ({EC_DANGER_HIGH} µS)")
+        if not faults.get("temp") and isinstance(temp, (int, float)) and -20 <= temp <= 80 \
+                and (temp < TEMP_DANGER_LOW or temp > TEMP_DANGER_HIGH):
+            danger_lines.append(f"הטמפרטורה ({temp:.1f}°C) בתחום מסוכן ({TEMP_DANGER_LOW:g}–{TEMP_DANGER_HIGH:g}°C)")
+        locked = bool(status.get("ph_pump_locked")) or bool(status.get("ec_pump_locked")) \
+            or bool(status.get("dilution_lock"))
+        if danger_lines or locked:
+            owner_email = cdata.get("owner_email") or ""
+            # סכנה עוקפת שעות שקט; נעילה בלבד מכבדת
+            allow_quiet = bool(danger_lines) or not in_quiet
+            if owner_email and allow_quiet and can_send_alert_email(mac, 3):
+                sent = send_actionable_alert_email(
+                    to_email=owner_email, mac=mac, device_name=device_name,
+                    danger_lines=danger_lines, locked=locked, status=status)
+                if sent:
+                    mark_alert_email_sent(mac, 3)
 
 
 def send_feedback_email(entry_id: str, entry: dict):
@@ -651,7 +658,7 @@ def send_subscription_reminder_email(to_email: str, mac: str, device_name: str, 
 
     tier_display = "PRO+" if tier == "pro_plus" else ("PRO" if tier == "pro" else tier)
     urgency_color = "#dc2626" if days_left <= 1 else ("#ea580c" if days_left <= 3 else "#0891b2")
-    urgency_emoji = "🚨" if days_left <= 1 else ("⚠️" if days_left <= 3 else "📅")
+    urgency_emoji = "📅"  # v25.88: חיוב, לא סכנה — בלי סירנה 🚨
     if days_left <= 1:
         urgency_label = "מנויך מסתיים מחר"
     elif days_left <= 3:
