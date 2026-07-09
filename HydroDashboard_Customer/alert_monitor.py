@@ -26,6 +26,12 @@ COOLDOWN_SECONDS = 3600           # התראה זהה לא תישלח שוב ב�
 COOLDOWN_EMAIL_WARNING = 7200     # מייל Warning לא יישלח שוב תוך שעתיים
 COOLDOWN_EMAIL_CRITICAL = 1800    # מייל Critical לא יישלח שוב תוך 30 דקות
 MAX_ALERT_EMAILS_PER_DAY = 3      # v25.88: תקרה יומית — מצב שנמשך לא שולח מייל ללא הגבלה
+# 2026-07-09: כיבוי גלובלי של מיילי התראה (סכנה/נעילה). החלטת Shimon —
+# ההתראות הקופצות בטלפון (FCM push) מספיקות, אין צורך לשגר מיילי התראה.
+# רק זה מבוטל: send_actionable_alert_email (סעיף 9 ב-evaluate_controller).
+# נשארים פעילים: Push לטלפון, תזכורת מנוי, תזכורת כיול, והדוח השבועי (ai_manager.py).
+# להפעלה חזרה — הפוך ל-True.
+ALERT_EMAILS_ENABLED = False
 OFFLINE_THRESHOLD_SEC = 30 * 60   # 30 דקות בלי lastUpdate = offline
 SUSTAINED_OUT_OF_RANGE_SEC = 3600 # שעה רצופה של חריגה לפני התראה (לא נבדק כאן – מוערך לפי לוג ה-RTDB realtime; MVP: מיידי)
 WATER_LOW_PCT = 15                # התראה כשהמפלס נופל מתחת לאחוז זה
@@ -452,7 +458,9 @@ def evaluate_controller(mac: str, cdata: dict):
     # 9. v25.88: ACTIONABLE alert email — נשלח רק על סכנה אמיתית (קריאה בתחום הנזק,
     # אותם ספים כמו ב-PWA + קושחת FW-ALERT-SEVERITY-DANGER-BANDS) או נעילה קשה. חריגה קלה
     # ש-alert_level מנפח בקושחה ישנה כבר לא שולחת מייל — המערכת מתקנת, המגמות בדוח היומי/שבועי.
-    if controller_stale:
+    if not ALERT_EMAILS_ENABLED:
+        pass  # מיילי התראה כבויים גלובלית (2026-07-09) — Push לטלפון עדיין פעיל
+    elif controller_stale:
         age = (now_ts() - int(last_update)) if last_update else -1
         print(f"  [alert-email-skip] {mac}: controller stale (last_update {age}s ago) — no email")
     else:
