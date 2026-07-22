@@ -1038,23 +1038,51 @@ def cleanup_reboot_log(mac: str, cdata: dict):
     return deleted
 
 
+# הצמתים ש-alert_monitor באמת צריך לכל בקר. במפורש ללא hourly/daily —
+# הם הכבדים ביותר + גדלים לנצח, והסקריפט אף פעם לא קורא אותם (רק מוחק ב-retention).
+# קריאת-על של כל עץ controllers/ כל 5 דק' משכה אותם לחינם = עיקר חריגת ה-no-cost.
+# ראה SESSION_NOTES 2026-07-22.
+CONTROLLER_SUBNODES = ("subscription", "realtime", "settings", "reboot_log",
+                       "last_calibration", "meta", "cycles", "owner_email")
+
+
+def load_controller_slim(mac: str) -> dict:
+    """בונה cdata מהצמתים הנחוצים בלבד (לא hourly/daily). חוסך תעבורת RTDB בסדר גודל."""
+    cdata = {}
+    base = db.reference(f"controllers/{mac}")
+    for key in CONTROLLER_SUBNODES:
+        try:
+            val = base.child(key).get()
+            if val is not None:
+                cdata[key] = val
+        except Exception as e:
+            print(f"  [slim-read-err] {mac}/{key}: {e}")
+    return cdata
+
+
 def main():
-    controllers = db.reference("controllers").get() or {}
+    # קריאת-מפתחות רדודה (shallow) — רק רשימת ה-MAC, לא כל העץ.
+    try:
+        mac_index = db.reference("controllers").get(shallow=True) or {}
+    except Exception as e:
+        print(f"[fatal] could not list controllers (shallow): {e}")
+        mac_index = {}
     total = 0
     downgraded = 0
     cal_reminders = 0
     sub_reminders = 0
     retention_deleted = 0
     reboot_log_cleaned = 0
-    for mac, cdata in controllers.items():
-        if not isinstance(cdata, dict):
+    for mac in mac_index.keys():
+        cdata = load_controller_slim(mac)
+        if not cdata:
             continue
         total += 1
         try:
             # אכיפת תוקף לפני בדיקת התראות
             if enforce_subscription_expiry(mac, cdata):
                 downgraded += 1
-                cdata = db.reference(f"controllers/{mac}").get() or cdata
+                cdata = load_controller_slim(mac)
             # V13.47: תזכורת מנוי לפני תפוגה (7/3/1 ימים)
             if check_subscription_reminder(mac, cdata):
                 sub_reminders += 1
