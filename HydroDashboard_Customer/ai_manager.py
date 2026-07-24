@@ -972,11 +972,39 @@ def should_send_today(prefs, now_dt=None):
     return (True, 'ok')
 
 
+def _read_controller_slim_ai(mac, daily_limit=200):
+    """קורא לבקר רק את הצמתים שהדוח היומי צריך — לא את כל צומת הבקר.
+    2026-07-22: קודם נקרא כל עץ controllers/ (כולל hourly=30 יום + daily=לנצח) לכל בקר =
+    חריגת רוחב-פס; עכשיו: צמתים קטנים + daily מוגבל ל-daily_limit הימים האחרונים
+    (ברירת מחדל 200 > 180 המקס' בצמחים)."""
+    base = db.reference(f'controllers/{mac}')
+    node = {}
+    for key in ('subscription', 'realtime', 'owner_email', 'hardware', 'settings', 'meta'):
+        try:
+            v = base.child(key).get()
+            if v is not None:
+                node[key] = v
+        except Exception as e:
+            print(f"  [ai-slim-read-err] {mac}/{key}: {e}")
+    try:
+        node['daily'] = base.child('daily').order_by_key().limit_to_last(daily_limit).get() or {}
+    except Exception as e:
+        print(f"  [ai-slim-read-err] {mac}/daily: {e}")
+        node['daily'] = {}
+    return node
+
+
 def process_all_controllers():
     _ensure_firebase()
-    print("Fetching all controllers from Firebase...")
-    all_controllers = db.reference('controllers').get() or {}
-    if not all_controllers:
+    print("Fetching controller list (shallow) from Firebase...")
+    # 2026-07-22: shallow key-list + per-controller slim read. The old whole-controllers-tree
+    # .get() dragged hourly(30d)+daily(forever) for EVERY controller once/day (grew unbounded).
+    try:
+        mac_index = db.reference('controllers').get(shallow=True) or {}
+    except Exception as e:
+        print(f"[fatal] could not list controllers (shallow): {e}")
+        return
+    if not mac_index:
         print("No controllers found.")
         return
 
@@ -992,7 +1020,7 @@ def process_all_controllers():
 
     # V25.24: monitoring counters — saved to RTDB + alert if error rate high
     stats = {
-        'total_controllers': len(all_controllers),
+        'total_controllers': len(mac_index),
         'sent_ok': 0,
         'gemini_errors': 0,
         'tier_blocked': 0,
@@ -1004,9 +1032,11 @@ def process_all_controllers():
         'rtdb_save_errors': 0,
     }
 
-    for controller_id, data in all_controllers.items():
+    for controller_id in mac_index.keys():
         print(f"\n[{controller_id}] -----------------------------------")
-        if not isinstance(data, dict):
+        # slim read: רק הצמתים שהדוח צריך (לא hourly, daily מוגבל) — ראה _read_controller_slim_ai
+        data = _read_controller_slim_ai(controller_id)
+        if not data:
             continue
 
         # 1. סינון לפי tier (subscription/tier; ברירת מחדל = free)

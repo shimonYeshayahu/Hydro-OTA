@@ -83,9 +83,12 @@ def is_quiet_hours() -> bool:
     return ist_hour >= QUIET_HOUR_START or ist_hour < QUIET_HOUR_END
 
 
-def get_user_for_controller(mac: str):
-    """מחזיר (uid, prefs, tokens) או None אם הבקר לא משויך."""
-    devices_root = db.reference("users").get(shallow=False) or {}
+def get_user_for_controller(mac: str, users_cache=None):
+    """מחזיר (uid, prefs, tokens) או None אם הבקר לא משויך.
+    users_cache: אם ניתן (dict של כל עץ users) — משתמשים בו במקום לקרוא את כל עץ
+    users שוב לכל בקר. 2026-07-22: קודם נקרא כל עץ users פעם לכל בקר כל 5 דק' =
+    חריגת רוחב-פס; עכשיו נקרא פעם אחת ב-main() ומועבר פנימה (כמו ai_manager)."""
+    devices_root = users_cache if users_cache is not None else (db.reference("users").get(shallow=False) or {})
     for uid, udata in devices_root.items():
         devices = (udata or {}).get("devices", {})
         if mac in devices:
@@ -280,14 +283,14 @@ def send_actionable_alert_email(to_email: str, mac: str, device_name: str,
         return False
 
 
-def evaluate_controller(mac: str, cdata: dict):
+def evaluate_controller(mac: str, cdata: dict, users_cache=None):
     """בודק 6 תנאים לבקר אחד ושולח התראות מתאימות."""
     sub = (cdata.get("subscription") or {})
     tier = sub.get("tier", "free")
     if tier not in TIER_ALLOWED:
         return  # Free או tier לא ידוע – מדלגים
 
-    uid, prefs, tokens = get_user_for_controller(mac)
+    uid, prefs, tokens = get_user_for_controller(mac, users_cache)
     if not uid or not tokens:
         return
 
@@ -1067,6 +1070,12 @@ def main():
     except Exception as e:
         print(f"[fatal] could not list controllers (shallow): {e}")
         mac_index = {}
+    # 2026-07-22: קוראים את עץ users פעם אחת לכל הריצה (לא פעם לכל בקר) — חיסכון רוחב-פס.
+    try:
+        users_cache = db.reference("users").get() or {}
+    except Exception as e:
+        print(f"[warn] could not preload users tree: {e}")
+        users_cache = None   # None → get_user_for_controller יחזור לקריאה-לכל-בקר (fallback בטוח)
     total = 0
     downgraded = 0
     cal_reminders = 0
@@ -1094,7 +1103,7 @@ def main():
             # תזכורת כיול שנתית
             if check_calibration_reminder(mac, cdata):
                 cal_reminders += 1
-            evaluate_controller(mac, cdata)
+            evaluate_controller(mac, cdata, users_cache)
         except Exception as e:
             print(f"[err] {mac}: {e}")
     pref_sent = process_email_pref_confirmations()
