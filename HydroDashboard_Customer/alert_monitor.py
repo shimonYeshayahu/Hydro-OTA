@@ -1045,21 +1045,51 @@ def cleanup_reboot_log(mac: str, cdata: dict):
 # הם הכבדים ביותר + גדלים לנצח, והסקריפט אף פעם לא קורא אותם (רק מוחק ב-retention).
 # קריאת-על של כל עץ controllers/ כל 5 דק' משכה אותם לחינם = עיקר חריגת ה-no-cost.
 # ראה SESSION_NOTES 2026-07-22.
-CONTROLLER_SUBNODES = ("subscription", "realtime", "settings", "reboot_log",
-                       "last_calibration", "meta", "cycles", "owner_email")
+# 2026-08-01 (RTDB_EFFICIENCY_PLAN.md 1.3): split by CADENCE, not just by node.
+# HOT  = what the ALERT path (evaluate_controller) needs — read EVERY run so alert
+#        latency stays <=5 min (customer-experience contract CX4).
+# COLD = maintenance-only nodes (cycle retention, calibration reminder). Those jobs are
+#        30-day / yearly concerns; reading them every 5 minutes was 3 extra requests per
+#        controller per run for nothing. Read them on the hourly maintenance pass instead.
+# Request cost is dominated by the per-request protocol floor (~1 KB), so cutting the
+# NUMBER of requests is what saves quota — not shrinking payloads.
+CONTROLLER_SUBNODES_HOT = ("subscription", "realtime", "settings", "owner_email")
+CONTROLLER_SUBNODES_COLD = ("last_calibration", "meta", "cycles")
+# kept for backwards-compat / external reference
+CONTROLLER_SUBNODES = CONTROLLER_SUBNODES_HOT + CONTROLLER_SUBNODES_COLD + ("reboot_log",)
 
 
-def load_controller_slim(mac: str) -> dict:
-    """בונה cdata מהצמתים הנחוצים בלבד (לא hourly/daily). חוסך תעבורת RTDB בסדר גודל."""
+def load_controller_slim(mac: str, include_cold: bool = True) -> dict:
+    """בונה cdata מהצמתים הנחוצים בלבד (לא hourly/daily). חוסך תעבורת RTDB בסדר גודל.
+
+    include_cold=False (ריצה רגילה): קורא רק את מה שנתיב ההתראות צריך, ו-reboot_log
+    מוגבל לחלון ה-reboot-rate (שעה) במקום כל הצומת שגדל ללא הגבלה.
+    include_cold=True (ריצת תחזוקה שעתית): קורא הכל + reboot_log מלא, כי
+    cleanup_reboot_log חייב לראות את הרשומות הישנות כדי למחוק אותן.
+    """
     cdata = {}
     base = db.reference(f"controllers/{mac}")
-    for key in CONTROLLER_SUBNODES:
+    keys = CONTROLLER_SUBNODES_HOT + (CONTROLLER_SUBNODES_COLD if include_cold else ())
+    for key in keys:
         try:
             val = base.child(key).get()
             if val is not None:
                 cdata[key] = val
         except Exception as e:
             print(f"  [slim-read-err] {mac}/{key}: {e}")
+    # reboot_log: full node only on the maintenance pass (cleanup needs the old entries);
+    # otherwise just the last hour, which is all the reboot-rate alert looks at.
+    try:
+        rl_ref = base.child("reboot_log")
+        if include_cold:
+            val = rl_ref.get()
+        else:
+            cutoff = now_ts() - REBOOT_RATE_WINDOW_SEC
+            val = rl_ref.order_by_key().start_at(str(int(cutoff))).get()
+        if val is not None:
+            cdata["reboot_log"] = val
+    except Exception as e:
+        print(f"  [slim-read-err] {mac}/reboot_log: {e}")
     return cdata
 
 
@@ -1076,6 +1106,14 @@ def main():
     except Exception as e:
         print(f"[warn] could not preload users tree: {e}")
         users_cache = None   # None → get_user_for_controller יחזור לקריאה-לכל-בקר (fallback בטוח)
+    # 2026-08-01: MAINTENANCE PASS gate. The cron runs every 5 min because ALERTS must be
+    # timely (CX4). The maintenance jobs below — subscription expiry, subscription reminder,
+    # cycle retention, 30-day reboot_log cleanup, yearly calibration reminder — are all
+    # daily/yearly concerns; running them 288x/day cost 3-4 extra RTDB requests per
+    # controller per run for no benefit. They now run on the first cron tick of each hour.
+    # A skipped tick (GitHub Actions drift) just defers maintenance one hour — harmless for
+    # 30-day/yearly logic. The ALERT path (evaluate_controller) still runs EVERY tick.
+    maintenance_due = datetime.now(timezone.utc).minute < 5
     total = 0
     downgraded = 0
     cal_reminders = 0
@@ -1083,26 +1121,28 @@ def main():
     retention_deleted = 0
     reboot_log_cleaned = 0
     for mac in mac_index.keys():
-        cdata = load_controller_slim(mac)
+        cdata = load_controller_slim(mac, include_cold=maintenance_due)
         if not cdata:
             continue
         total += 1
         try:
-            # אכיפת תוקף לפני בדיקת התראות
-            if enforce_subscription_expiry(mac, cdata):
-                downgraded += 1
-                cdata = load_controller_slim(mac)
-            # V13.47: תזכורת מנוי לפני תפוגה (7/3/1 ימים)
-            if check_subscription_reminder(mac, cdata):
-                sub_reminders += 1
-            # V13.31: אכיפת שמירת מחזורים לפי tier (כולל grace period)
-            _, d = enforce_cycle_retention(mac, cdata)
-            retention_deleted += d
-            # V13.26: ניקוי reboot_log ישן מ-30 יום
-            reboot_log_cleaned += cleanup_reboot_log(mac, cdata)
-            # תזכורת כיול שנתית
-            if check_calibration_reminder(mac, cdata):
-                cal_reminders += 1
+            if maintenance_due:
+                # אכיפת תוקף לפני בדיקת התראות
+                if enforce_subscription_expiry(mac, cdata):
+                    downgraded += 1
+                    cdata = load_controller_slim(mac, include_cold=True)
+                # V13.47: תזכורת מנוי לפני תפוגה (7/3/1 ימים)
+                if check_subscription_reminder(mac, cdata):
+                    sub_reminders += 1
+                # V13.31: אכיפת שמירת מחזורים לפי tier (כולל grace period)
+                _, d = enforce_cycle_retention(mac, cdata)
+                retention_deleted += d
+                # V13.26: ניקוי reboot_log ישן מ-30 יום
+                reboot_log_cleaned += cleanup_reboot_log(mac, cdata)
+                # תזכורת כיול שנתית
+                if check_calibration_reminder(mac, cdata):
+                    cal_reminders += 1
+            # ALERT path — every run, unchanged cadence (CX4: alert within 5 min)
             evaluate_controller(mac, cdata, users_cache)
         except Exception as e:
             print(f"[err] {mac}: {e}")
