@@ -931,6 +931,165 @@ def send_report_email(client_email, controller_id, report_md, cycle_count, days_
     server.quit()
 
 
+# =========================================================
+# v25.56 / Phase E — Home weekly report (short, friendly, 1 rule-based insight).
+# Format spec: SESSION_NOTES.md "Home weekly report format". Decoupled from the
+# daily Gemini path. Plain-text email, no charts, no markdown. Insight phrasing
+# is templated Hebrew (not Gemini-generated) for reliability — Gemini would add
+# variance and hallucination risk for a 1-line summary.
+# =========================================================
+
+def build_home_weekly_report_body(settings, hourly_node, daily_node, device_name=None):
+    """Build the Hebrew body string. ~10 lines, no tables, no forecast."""
+    now = datetime.now()
+    week_ago = now - timedelta(days=7)
+    prior_week_ago = now - timedelta(days=14)
+
+    # --- Slice daily/ into last week + prior week ---
+    last_week_daily = []
+    prior_week_daily = []
+    for date_key, day_data in (daily_node or {}).items():
+        if not isinstance(day_data, dict):
+            continue
+        try:
+            d = datetime.strptime(date_key, '%Y-%m-%d')
+        except ValueError:
+            continue
+        if d >= week_ago:
+            last_week_daily.append((d, day_data))
+        elif d >= prior_week_ago:
+            prior_week_daily.append((d, day_data))
+
+    # --- Slice hourly/ for drift detection (last 7 days only) ---
+    last_week_hourly = []
+    for ts_key, hr_data in (hourly_node or {}).items():
+        if not isinstance(hr_data, dict):
+            continue
+        try:
+            ts = int(hr_data.get('ts') or ts_key)
+            d = datetime.fromtimestamp(ts)
+        except (ValueError, TypeError):
+            continue
+        if d >= week_ago:
+            last_week_hourly.append((d, hr_data))
+    last_week_hourly.sort(key=lambda e: e[0])
+
+    # --- Averages from daily/ ---
+    def _avg(entries, key):
+        vals = [float(d.get(key, 0) or 0) for _, d in entries if d.get(key) is not None]
+        vals = [v for v in vals if v > 0]
+        return sum(vals) / len(vals) if vals else 0.0
+
+    ph_avg = _avg(last_week_daily, 'ph_avg')
+    ec_avg = _avg(last_week_daily, 'ec_avg')
+
+    # --- Consumption (mL): sec_total × ml_per_min / 60 ---
+    ph_pump_mlmin = float(settings.get('ph_pump') or 0)
+    ec_pump_mlmin = float(settings.get('ec_pump') or 0)
+    ph_sec_total = sum(int(d.get('ph_sec_total', 0) or 0) for _, d in last_week_daily)
+    ec_sec_total = sum(int(d.get('ec_sec_total', 0) or 0) for _, d in last_week_daily)
+    ph_ml_week = round((ph_sec_total / 60.0) * ph_pump_mlmin)
+    ec_ml_week = round((ec_sec_total / 60.0) * ec_pump_mlmin)
+    ph_sec_prior = sum(int(d.get('ph_sec_total', 0) or 0) for _, d in prior_week_daily)
+    ec_sec_prior = sum(int(d.get('ec_sec_total', 0) or 0) for _, d in prior_week_daily)
+    ph_ml_prior = round((ph_sec_prior / 60.0) * ph_pump_mlmin)
+    ec_ml_prior = round((ec_sec_prior / 60.0) * ec_pump_mlmin)
+
+    # --- Uptime: sum hours_with_data across the 7 days; max 168 = 7×24 ---
+    uptime_hours = sum(int(d.get('hours_with_data', 0) or 0) for _, d in last_week_daily)
+    possible_hours = 168
+    if uptime_hours > possible_hours:
+        uptime_hours = possible_hours
+
+    insight = _compute_home_weekly_insight(
+        last_week_hourly=last_week_hourly,
+        settings=settings,
+        ph_ml_week=ph_ml_week, ec_ml_week=ec_ml_week,
+        ph_ml_prior=ph_ml_prior, ec_ml_prior=ec_ml_prior,
+    )
+
+    greet_name = device_name or 'שלום'
+
+    uptime_line = f"⚡ הבקר רץ ללא תקלות {uptime_hours} שעות מתוך {possible_hours}"
+    if (possible_hours - uptime_hours) > 24:
+        uptime_line += " — קצת פחות מהרגיל"
+
+    lines = [
+        f"שלום {greet_name},",
+        "",
+        "שבוע שעבר במערכת שלך:",
+        "",
+        f"🌱 הצמחים שלך קיבלו מים יציבים (pH ממוצע {ph_avg:.1f}, EC ממוצע {ec_avg:.1f})",
+        f'💧 צרכת השבוע: {ph_ml_week} מ"ל חומצה, {ec_ml_week} מ"ל דשן',
+        uptime_line,
+    ]
+    if insight:
+        lines.append("")
+        lines.append(f"💡 {insight}")
+    lines.append("")
+    lines.append("נתראה בשבוע הבא,")
+    lines.append("SmartHydro")
+    return "\n".join(lines)
+
+
+def _compute_home_weekly_insight(last_week_hourly, settings, ph_ml_week, ec_ml_week,
+                                  ph_ml_prior, ec_ml_prior):
+    """
+    Rule-based — returns one Hebrew string or None. No generic filler.
+    Priority:
+      1. pH drifted out of target for >6 consecutive hours on at least one day.
+      2. Consumption spike >50% vs prior week.
+    """
+    ph_min = float(settings.get('ph_min') or 0)
+    ph_max = float(settings.get('ph_max') or 0)
+    if ph_min > 0 and ph_max > 0 and last_week_hourly:
+        by_day = {}
+        for d, hr in last_week_hourly:
+            ph = float(hr.get('ph_avg', 0) or 0)
+            if ph <= 0:
+                continue
+            by_day.setdefault(d.date(), []).append((d.hour, ph))
+        for day, samples in by_day.items():
+            samples.sort()
+            run_low = run_high = 0
+            best_low = best_high = 0
+            for _, ph in samples:
+                if ph < ph_min:
+                    run_low += 1; best_low = max(best_low, run_low); run_high = 0
+                elif ph > ph_max:
+                    run_high += 1; best_high = max(best_high, run_high); run_low = 0
+                else:
+                    run_low = run_high = 0
+            if best_low > 6:
+                return (f"שמנו לב שב-{day.strftime('%d/%m')} ה-pH ירד מתחת ליעד למשך "
+                        f"{best_low} שעות רצופות. אם זה חוזר, בדוק את כיול ה-pH ואת תמיסת החומצה.")
+            if best_high > 6:
+                return (f"שמנו לב שב-{day.strftime('%d/%m')} ה-pH עלה מעל היעד למשך "
+                        f"{best_high} שעות רצופות. אם זה חוזר, בדוק את כיול ה-pH ושהמשאבה לא נסתמה.")
+
+    if ph_ml_prior > 0 and ph_ml_week > ph_ml_prior * 1.5:
+        return (f'השבוע צרכת {ph_ml_week} מ"ל חומצה לעומת {ph_ml_prior} מ"ל בשבוע שעבר — קפיצה משמעותית. '
+                f"אם זה לא בעקבות שינוי במים או בצמחים, בדוק שהחיישן עדיין מכוייל.")
+    if ec_ml_prior > 0 and ec_ml_week > ec_ml_prior * 1.5:
+        return (f'השבוע צרכת {ec_ml_week} מ"ל דשן לעומת {ec_ml_prior} מ"ל בשבוע שעבר — קפיצה משמעותית. '
+                f"בדוק שהיעדי EC שלך לא נקבעו גבוה מדי לשלב הצמיחה.")
+    return None
+
+
+def send_home_weekly_email(client_email, body_text, device_name=None):
+    """Plain-text Hebrew email — no HTML wrapper, no chart, no markdown."""
+    friendly_name = device_name if device_name else "SmartHydro"
+    msg = MIMEText(body_text, 'plain', 'utf-8')
+    msg['From'] = SENDER_EMAIL
+    msg['To'] = client_email
+    msg['Subject'] = f"📧 דוח שבועי – {friendly_name}"
+    server = smtplib.SMTP('smtp.gmail.com', 587)
+    server.starttls()
+    server.login(SENDER_EMAIL, SENDER_PASSWORD)
+    server.send_message(msg)
+    server.quit()
+
+
 def get_email_prefs_by_email(target_email, all_users=None):
     """PWA v25: מוצא העדפות מייל לפי כתובת. מחזיר dict או None.
     all_users: optional cache - אם מועבר, חוסך קריאה חוזרת."""
@@ -975,8 +1134,9 @@ def should_send_today(prefs, now_dt=None):
 def _read_controller_slim_ai(mac, daily_limit=200):
     """קורא לבקר רק את הצמתים שהדוח היומי צריך — לא את כל צומת הבקר.
     2026-07-22: קודם נקרא כל עץ controllers/ (כולל hourly=30 יום + daily=לנצח) לכל בקר =
-    חריגת רוחב-פס; עכשיו: צמתים קטנים + daily מוגבל ל-daily_limit הימים האחרונים
-    (ברירת מחדל 200 > 180 המקס' בצמחים)."""
+    חריגת רוחב-פס; עכשיו: 6 צמתים קטנים + daily מוגבל ל-daily_limit הימים האחרונים
+    (מכסה מחזור ארוך; ברירת מחדל 200 > 180 המקס' בצמחים). hourly נקרא בנפרד רק במסלול
+    הבית (הצרכן היחיד שלו)."""
     base = db.reference(f'controllers/{mac}')
     node = {}
     for key in ('subscription', 'realtime', 'owner_email', 'hardware', 'settings', 'meta'):
@@ -1067,6 +1227,39 @@ def process_all_controllers():
             print(f"[{controller_id}] Skipped: no owner_email")
             stats['no_owner_email'] += 1
             continue
+
+        # v25.56 / Phase E — Home customers get a short weekly report on Sundays.
+        # Farm + customers without customer_type continue on the existing daily flow below.
+        hardware_node = data.get('hardware', {}) if isinstance(data.get('hardware'), dict) else {}
+        customer_type = str(hardware_node.get('customer_type', '') or '').strip().lower()
+        if customer_type == 'home':
+            settings_home = data.get('settings', {}) if isinstance(data.get('settings'), dict) else {}
+            weekly_enabled = settings_home.get('email_weekly_report_enabled', True)
+            if not weekly_enabled:
+                print(f"[{controller_id}] Skipped: home_weekly_disabled")
+                stats['opted_out'] += 1
+                continue
+            if datetime.now().isoweekday() != 7:  # Sunday only (ISO: Mon=1..Sun=7)
+                print(f"[{controller_id}] Skipped: home_not_sunday")
+                stats.setdefault('home_not_sunday', 0)
+                stats['home_not_sunday'] += 1
+                continue
+            try:
+                # hourly נקרא כאן בלבד (בית + יום ראשון) — לא נמשך עבור farm/היומי
+                _hourly = db.reference(f'controllers/{controller_id}/hourly').get()
+                body_text = build_home_weekly_report_body(
+                    settings=settings_home,
+                    hourly_node=_hourly if isinstance(_hourly, dict) else {},
+                    daily_node=data.get('daily', {}) if isinstance(data.get('daily'), dict) else {},
+                    device_name=settings_home.get('deviceName')
+                )
+                send_home_weekly_email(owner_email, body_text, settings_home.get('deviceName'))
+                print(f"[{controller_id}] Home weekly report sent to {owner_email}")
+                stats['sent_ok'] += 1
+            except Exception as e_home:
+                print(f"[{controller_id}] Home weekly error: {e_home}")
+                stats['email_errors'] += 1
+            continue  # IMPORTANT: Home customers never fall through to the Farm/daily path.
 
         # PWA v25: בדיקת email_prefs של המשתמש
         email_prefs = get_email_prefs_by_email(owner_email, all_users=all_users)
