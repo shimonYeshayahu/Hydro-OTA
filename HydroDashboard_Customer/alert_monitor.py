@@ -15,6 +15,7 @@ import json
 import time
 import smtplib
 from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 
@@ -37,7 +38,7 @@ SUSTAINED_OUT_OF_RANGE_SEC = 3600 # שעה רצופה של חריגה לפני �
 WATER_LOW_PCT = 15                # התראה כשהמפלס נופל מתחת לאחוז זה
 QUIET_HOUR_START = 22
 QUIET_HOUR_END = 7
-IST_OFFSET = 3  # IDT (קיץ). חורף = 2. לצורך MVP – ניקח 3.
+ISRAEL_TZ = ZoneInfo("Asia/Jerusalem")  # שעון ישראל אמיתי — קיץ/חורף מתחלפים לבד
 
 CRITICAL_ALERTS = {"pump_lock", "controller_offline"}  # תמיד נשלחות גם בשעות שקט
 TIER_ALLOWED = ("pro", "pro_plus")
@@ -64,7 +65,7 @@ FEEDBACK_TYPE_LABELS = {
 DATABASE_URL = os.getenv("FIREBASE_DATABASE_URL")
 service_account_info = json.loads(os.getenv("FIREBASE_SERVICE_ACCOUNT"))
 
-print(f"[{datetime.utcnow().isoformat()}Z] Alert monitor starting...")
+print(f"[{datetime.now(timezone.utc).isoformat()}] Alert monitor starting...")
 cred = credentials.Certificate(service_account_info)
 if not firebase_admin._apps:
     firebase_admin.initialize_app(cred, {'databaseURL': DATABASE_URL})
@@ -74,10 +75,12 @@ def now_ts() -> int:
     return int(time.time())
 
 
-def is_quiet_hours() -> bool:
-    """22:00–07:00 שעון ישראל (IDT). מחזיר True בתוך שעות שקט."""
-    utc_hour = datetime.now(timezone.utc).hour
-    ist_hour = (utc_hour + IST_OFFSET) % 24
+def is_quiet_hours(now=None) -> bool:
+    """22:00–07:00 שעון ישראל (קיץ או חורף). מחזיר True בתוך שעות שקט.
+    now: datetime עם אזור זמן, לבדיקות בלבד (ברירת מחדל: עכשיו)."""
+    if now is None:
+        now = datetime.now(timezone.utc)
+    ist_hour = now.astimezone(ISRAEL_TZ).hour
     if QUIET_HOUR_START < QUIET_HOUR_END:
         return QUIET_HOUR_START <= ist_hour < QUIET_HOUR_END
     return ist_hour >= QUIET_HOUR_START or ist_hour < QUIET_HOUR_END
