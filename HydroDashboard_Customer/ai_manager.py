@@ -939,15 +939,38 @@ def send_report_email(client_email, controller_id, report_md, cycle_count, days_
 # variance and hallucination risk for a 1-line summary.
 # =========================================================
 
-def build_home_weekly_report_body(settings, hourly_node, daily_node, device_name=None):
-    """Build the Hebrew body string. ~10 lines, no tables, no forecast."""
-    now = datetime.now()
-    week_ago = now - timedelta(days=7)
-    prior_week_ago = now - timedelta(days=14)
+def build_home_weekly_report_body(settings, hourly_node, daily_node, device_name=None,
+                                  realtime=None, now=None):
+    """Build the Hebrew body string — short, every line backed by the week's data.
 
-    # --- Slice daily/ into last week + prior week ---
-    last_week_daily = []
-    prior_week_daily = []
+    2026-11-08 rewrite (Shimon: "a mail that really reflects the state"). Fixes:
+      - the week = the last 7 COMPLETE calendar days (yesterday and 6 before); the old
+        window (now - 7 days, compared with midnight-parsed date keys) dropped the first
+        day and then divided by 168 -> "144 of 168" on a controller that never stopped.
+      - acid / fertilizer mL use the flow rate the controller reports
+        (realtime/status/pumps/{i}/mlmin); settings/ph_pump is absent on most
+        controllers, so acid always read 0.
+      - the status line states pH and EC against the targets instead of a fixed
+        "stable water" sentence.
+      - the insight follows one continuous out-of-band run across midnight, and its
+        advice depends on whether acid was actually injected (pH falling with no acid
+        is not an acid problem).
+    """
+    now = now or datetime.now()
+    realtime = realtime if isinstance(realtime, dict) else {}
+    settings = settings if isinstance(settings, dict) else {}
+    today0 = datetime(now.year, now.month, now.day)
+    week_start = today0 - timedelta(days=7)      # first complete day
+    prior_start = today0 - timedelta(days=14)
+
+    def _f(v):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return 0.0
+
+    # --- daily/ : last 7 complete days + the 7 before ---
+    week_daily, prior_daily = [], []
     for date_key, day_data in (daily_node or {}).items():
         if not isinstance(day_data, dict):
             continue
@@ -955,125 +978,238 @@ def build_home_weekly_report_body(settings, hourly_node, daily_node, device_name
             d = datetime.strptime(date_key, '%Y-%m-%d')
         except ValueError:
             continue
-        if d >= week_ago:
-            last_week_daily.append((d, day_data))
-        elif d >= prior_week_ago:
-            prior_week_daily.append((d, day_data))
+        if week_start <= d < today0:
+            week_daily.append((d, day_data))
+        elif prior_start <= d < week_start:
+            prior_daily.append((d, day_data))
+    week_daily.sort(key=lambda e: e[0])
 
-    # --- Slice hourly/ for drift detection (last 7 days only) ---
-    last_week_hourly = []
-    for ts_key, hr_data in (hourly_node or {}).items():
-        if not isinstance(hr_data, dict):
+    # --- hourly/ : same window ---
+    week_hourly = []
+    for ts_key, hr in (hourly_node or {}).items():
+        if not isinstance(hr, dict):
             continue
         try:
-            ts = int(hr_data.get('ts') or ts_key)
-            d = datetime.fromtimestamp(ts)
-        except (ValueError, TypeError):
+            d = datetime.fromtimestamp(int(hr.get('ts') or ts_key))
+        except (ValueError, TypeError, OSError):
             continue
-        if d >= week_ago:
-            last_week_hourly.append((d, hr_data))
-    last_week_hourly.sort(key=lambda e: e[0])
+        if week_start <= d < today0:
+            week_hourly.append((d, hr))
+    week_hourly.sort(key=lambda e: e[0])
 
-    # --- Averages from daily/ ---
+    # --- flow rates the controller uses ---
+    pumps = (realtime.get('status') or {}).get('pumps') if isinstance(realtime.get('status'), dict) else None
+    if isinstance(pumps, dict):
+        pumps = [pumps.get(str(i)) or pumps.get(i) for i in range(5)]
+    pumps = pumps if isinstance(pumps, list) else []
+
+    def _pump(i):
+        p = pumps[i] if i < len(pumps) else None
+        return p if isinstance(p, dict) else {}
+
+    acid_mlmin = _f(_pump(0).get('mlmin')) or _f(settings.get('ph_pump'))
+    fert_idx = next((i for i in range(1, len(pumps))
+                     if _pump(i).get('role') in ('ec_up', 'base_a') and _pump(i).get('enabled', True)), 1)
+    fert_mlmin = _f(_pump(fert_idx).get('mlmin')) or _f(settings.get('ec_pump'))
+    has_base = any(_pump(i).get('role') == 'ph_up' and _pump(i).get('enabled', True)
+                   for i in range(1, len(pumps)))
+
+    def _sec(entries, key):
+        return sum(int(_f(d.get(key))) for _, d in entries)
+
+    ph_sec = _sec(week_daily, 'ph_sec_total')
+    ec_sec = _sec(week_daily, 'ec_sec_total')
+    ph_ml = round(ph_sec / 60.0 * acid_mlmin)
+    ec_ml = round(ec_sec / 60.0 * fert_mlmin)
+    ph_ml_prior = round(_sec(prior_daily, 'ph_sec_total') / 60.0 * acid_mlmin)
+    ec_ml_prior = round(_sec(prior_daily, 'ec_sec_total') / 60.0 * fert_mlmin)
+
+    # --- readings vs targets ---
+    ph_min, ph_max = _f(settings.get('ph_min')), _f(settings.get('ph_max'))
+    ec_min, ec_max = _f(settings.get('ec_min')), _f(settings.get('ec_max'))
+    ph_vals = [(d, _f(h.get('ph_avg'))) for d, h in week_hourly if _f(h.get('ph_avg')) > 0]
+    ec_vals = [(d, _f(h.get('ec_avg'))) for d, h in week_hourly if _f(h.get('ec_avg')) > 0]
+
     def _avg(entries, key):
-        vals = [float(d.get(key, 0) or 0) for _, d in entries if d.get(key) is not None]
-        vals = [v for v in vals if v > 0]
+        vals = [_f(d.get(key)) for _, d in entries if _f(d.get(key)) > 0]
         return sum(vals) / len(vals) if vals else 0.0
 
-    ph_avg = _avg(last_week_daily, 'ph_avg')
-    ec_avg = _avg(last_week_daily, 'ec_avg')
+    ph_avg = _avg(week_daily, 'ph_avg')
+    ec_avg = _avg(week_daily, 'ec_avg')
 
-    # --- Consumption (mL): sec_total × ml_per_min / 60 ---
-    ph_pump_mlmin = float(settings.get('ph_pump') or 0)
-    ec_pump_mlmin = float(settings.get('ec_pump') or 0)
-    ph_sec_total = sum(int(d.get('ph_sec_total', 0) or 0) for _, d in last_week_daily)
-    ec_sec_total = sum(int(d.get('ec_sec_total', 0) or 0) for _, d in last_week_daily)
-    ph_ml_week = round((ph_sec_total / 60.0) * ph_pump_mlmin)
-    ec_ml_week = round((ec_sec_total / 60.0) * ec_pump_mlmin)
-    ph_sec_prior = sum(int(d.get('ph_sec_total', 0) or 0) for _, d in prior_week_daily)
-    ec_sec_prior = sum(int(d.get('ec_sec_total', 0) or 0) for _, d in prior_week_daily)
-    ph_ml_prior = round((ph_sec_prior / 60.0) * ph_pump_mlmin)
-    ec_ml_prior = round((ec_sec_prior / 60.0) * ec_pump_mlmin)
+    def _share(vals, lo, hi):
+        if not vals or lo <= 0 or hi <= 0:
+            return None
+        n = len(vals)
+        return (sum(1 for _, v in vals if lo <= v <= hi) / n,
+                sum(1 for _, v in vals if v < lo) / n,
+                sum(1 for _, v in vals if v > hi) / n)
 
-    # --- Uptime: sum hours_with_data across the 7 days; max 168 = 7×24 ---
-    uptime_hours = sum(int(d.get('hours_with_data', 0) or 0) for _, d in last_week_daily)
-    possible_hours = 168
-    if uptime_hours > possible_hours:
-        uptime_hours = possible_hours
+    ph_share = _share(ph_vals, ph_min, ph_max)
+    ec_share = _share(ec_vals, ec_min, ec_max)
 
-    insight = _compute_home_weekly_insight(
-        last_week_hourly=last_week_hourly,
-        settings=settings,
-        ph_ml_week=ph_ml_week, ec_ml_week=ec_ml_week,
-        ph_ml_prior=ph_ml_prior, ec_ml_prior=ec_ml_prior,
+    def _pct(x):
+        return f"{round(x * 100)}%"
+
+    def _metric_line(icon, name, avg, fmt, lo, hi, share):
+        if not avg:
+            return f"{icon} {name}: אין מספיק נתונים השבוע"
+        line = f"{icon} {name} ממוצע {format(avg, fmt)}"
+        if share is None:
+            return line
+        lo_s, hi_s = format(lo, fmt), format(hi, fmt)
+        line += f" (יעד {lo_s}–{hi_s})"
+        inb, below, above = share
+        if inb >= 0.95:
+            return line + " — בטווח כל השבוע ✓"
+        parts = [f"בטווח {_pct(inb)} מהזמן"]
+        if below >= 0.05:
+            parts.append(f"מתחת ליעד {_pct(below)}")
+        if above >= 0.05:
+            parts.append(f"מעל היעד {_pct(above)}")
+        return line + " — " + ", ".join(parts)
+
+    ph_line = _metric_line('🌱', 'pH', ph_avg, '.1f', ph_min, ph_max, ph_share)
+    ec_line = _metric_line('🧪', 'EC', ec_avg, '.0f', ec_min, ec_max, ec_share)
+    all_good = bool(ph_share and ec_share and ph_share[0] >= 0.95 and ec_share[0] >= 0.95)
+
+    # --- reporting hours ---
+    days_n = 7
+    possible_hours = 24 * days_n
+    uptime_hours = min(possible_hours, sum(int(_f(d.get('hours_with_data'))) for _, d in week_daily))
+    uptime_line = f"⚡ הבקר דיווח נתונים {uptime_hours} שעות מתוך {possible_hours}"
+    if possible_hours - uptime_hours > 24:
+        uptime_line += " — היו הפסקות; כדאי לבדוק חשמל ו-WiFi"
+
+    insights = _compute_home_weekly_insights(
+        ph_vals=ph_vals, ec_vals=ec_vals, week_daily=week_daily,
+        ph_min=ph_min, ph_max=ph_max, ec_min=ec_min, ec_max=ec_max,
+        ec_share=ec_share, has_base=has_base,
+        acid_mlmin=acid_mlmin, ec_ml=ec_ml,
+        ph_ml=ph_ml, ph_ml_prior=ph_ml_prior, ec_ml_prior=ec_ml_prior,
     )
 
+    last_day = today0 - timedelta(days=1)
     greet_name = device_name or 'שלום'
-
-    uptime_line = f"⚡ הבקר רץ ללא תקלות {uptime_hours} שעות מתוך {possible_hours}"
-    if (possible_hours - uptime_hours) > 24:
-        uptime_line += " — קצת פחות מהרגיל"
-
     lines = [
         f"שלום {greet_name},",
         "",
-        "שבוע שעבר במערכת שלך:",
+        f"השבוע במערכת שלך ({week_start.strftime('%d/%m')}–{last_day.strftime('%d/%m')}):",
         "",
-        f"🌱 הצמחים שלך קיבלו מים יציבים (pH ממוצע {ph_avg:.1f}, EC ממוצע {ec_avg:.1f})",
-        f'💧 צרכת השבוע: {ph_ml_week} מ"ל חומצה, {ec_ml_week} מ"ל דשן',
+    ]
+    if all_good:
+        lines.append("✅ המים היו בטווח היעד כל השבוע.")
+    lines += [
+        ph_line,
+        ec_line,
+        f'💧 הוזרקו השבוע: {ph_ml} מ"ל חומצה, {ec_ml} מ"ל דשן',
         uptime_line,
     ]
-    if insight:
+    for ins in insights:
         lines.append("")
-        lines.append(f"💡 {insight}")
+        lines.append(f"💡 {ins}")
     lines.append("")
     lines.append("נתראה בשבוע הבא,")
     lines.append("SmartHydro")
     return "\n".join(lines)
 
 
-def _compute_home_weekly_insight(last_week_hourly, settings, ph_ml_week, ec_ml_week,
-                                  ph_ml_prior, ec_ml_prior):
-    """
-    Rule-based — returns one Hebrew string or None. No generic filler.
-    Priority:
-      1. pH drifted out of target for >6 consecutive hours on at least one day.
-      2. Consumption spike >50% vs prior week.
-    """
-    ph_min = float(settings.get('ph_min') or 0)
-    ph_max = float(settings.get('ph_max') or 0)
-    if ph_min > 0 and ph_max > 0 and last_week_hourly:
-        by_day = {}
-        for d, hr in last_week_hourly:
-            ph = float(hr.get('ph_avg', 0) or 0)
-            if ph <= 0:
-                continue
-            by_day.setdefault(d.date(), []).append((d.hour, ph))
-        for day, samples in by_day.items():
-            samples.sort()
-            run_low = run_high = 0
-            best_low = best_high = 0
-            for _, ph in samples:
-                if ph < ph_min:
-                    run_low += 1; best_low = max(best_low, run_low); run_high = 0
-                elif ph > ph_max:
-                    run_high += 1; best_high = max(best_high, run_high); run_low = 0
-                else:
-                    run_low = run_high = 0
-            if best_low > 6:
-                return (f"שמנו לב שב-{day.strftime('%d/%m')} ה-pH ירד מתחת ליעד למשך "
-                        f"{best_low} שעות רצופות. אם זה חוזר, בדוק את כיול ה-pH ואת תמיסת החומצה.")
-            if best_high > 6:
-                return (f"שמנו לב שב-{day.strftime('%d/%m')} ה-pH עלה מעל היעד למשך "
-                        f"{best_high} שעות רצופות. אם זה חוזר, בדוק את כיול ה-pH ושהמשאבה לא נסתמה.")
+def _out_runs(vals, test):
+    """Continuous runs of consecutive hourly samples (gap <= 90 min) where test(v)."""
+    runs, cur, prev = [], [], None
+    for d, v in vals:
+        cont = prev is not None and (d - prev).total_seconds() <= 5400
+        if test(v):
+            if cur and not cont:
+                runs.append(cur)
+                cur = []
+            cur.append((d, v))
+        elif cur:
+            runs.append(cur)
+            cur = []
+        prev = d
+    if cur:
+        runs.append(cur)
+    return runs
 
-    if ph_ml_prior > 0 and ph_ml_week > ph_ml_prior * 1.5:
-        return (f'השבוע צרכת {ph_ml_week} מ"ל חומצה לעומת {ph_ml_prior} מ"ל בשבוע שעבר — קפיצה משמעותית. '
-                f"אם זה לא בעקבות שינוי במים או בצמחים, בדוק שהחיישן עדיין מכוייל.")
-    if ec_ml_prior > 0 and ec_ml_week > ec_ml_prior * 1.5:
-        return (f'השבוע צרכת {ec_ml_week} מ"ל דשן לעומת {ec_ml_prior} מ"ל בשבוע שעבר — קפיצה משמעותית. '
-                f"בדוק שהיעדי EC שלך לא נקבעו גבוה מדי לשלב הצמיחה.")
-    return None
+
+def _compute_home_weekly_insights(ph_vals, ec_vals, week_daily, ph_min, ph_max,
+                                   ec_min, ec_max, ec_share, has_base, acid_mlmin,
+                                   ec_ml, ph_ml, ph_ml_prior, ec_ml_prior):
+    """Up to two Hebrew lines, each tied to what the data shows. No filler."""
+    out = []
+
+    def _fmt_t(d):
+        return d.strftime('%d/%m %H:00')
+
+    def _acid_ml_on(days):
+        sec = sum(int(float(dd.get('ph_sec_total') or 0)) for d, dd in week_daily if d.date() in days)
+        return round(sec / 60.0 * acid_mlmin) if acid_mlmin else (1 if sec else 0)
+
+    # 1. the longest pH run outside the target (> 6 h), across midnight
+    if ph_min > 0 and ph_max > 0 and ph_vals:
+        lows = _out_runs(ph_vals, lambda v: v < ph_min)
+        highs = _out_runs(ph_vals, lambda v: v > ph_max)
+        best = max(lows + highs, key=len, default=[])
+        if len(best) > 6:
+            low = best[0][1] < ph_min
+            hours = len(best)
+            days = {d.date() for d, _ in best}
+            acid = _acid_ml_on(days)
+            extreme = min(v for _, v in best) if low else max(v for _, v in best)
+            when = f"מ-{_fmt_t(best[0][0])} עד {_fmt_t(best[-1][0])}"
+            if low:
+                txt = (f"ה-pH היה מתחת ליעד {hours} שעות רצופות ({when}), "
+                       f"והנמוך ביותר היה {extreme:.1f}. ")
+                if acid == 0:
+                    txt += "באותו זמן לא הוזרקה חומצה — ה-pH ירד מעצמו. "
+                    if has_base:
+                        txt += "אם זה חוזר, בדוק את בקבוק הבסיס ואת הצינורית שלו."
+                    else:
+                        txt += ("למערכת אין משאבת בסיס שמעלה pH, ולכן היא לא יכולה לתקן ירידה כזו. "
+                                "מים טריים מעלים את ה-pH; אם זה חוזר, אפשר להרחיב מעט את טווח ה-pH.")
+                else:
+                    txt += (f'באותם ימים הוזרקו {acid} מ"ל חומצה. '
+                            "אם זה חוזר, בדוק את כיול חיישן ה-pH.")
+            else:
+                txt = (f"ה-pH היה מעל היעד {hours} שעות רצופות ({when}), "
+                       f"והגבוה ביותר היה {extreme:.1f}. ")
+                if acid == 0:
+                    txt += "באותו זמן לא הוזרקה חומצה — בדוק שהאוטומציה של החומצה פעילה."
+                else:
+                    txt += (f'הוזרקו {acid} מ"ל חומצה וה-pH לא חזר לטווח — '
+                            "בדוק שבקבוק החומצה לא ריק ושהצינורית לא סתומה.")
+            out.append(txt)
+
+    # 2. EC outside the target most of the week
+    if ec_share and ec_min > 0 and ec_max > 0:
+        _inb, below, above = ec_share
+        if above >= 0.5:
+            top = max(v for _, v in ec_vals)
+            txt = f"ה-EC היה מעל היעד {round(above * 100)}% מהשבוע (עד {top:.0f}). "
+            if ec_ml == 0:
+                txt += "הבקר לא הזריק דשן כי לא היה צורך. החלפת מים תוריד אותו."
+            else:
+                txt += f'הוזרקו {ec_ml} מ"ל דשן — בדוק שיעד ה-EC מתאים לצמחים.'
+            out.append(txt)
+        elif below >= 0.5:
+            low = min(v for _, v in ec_vals)
+            txt = f"ה-EC היה מתחת ליעד {round(below * 100)}% מהשבוע (עד {low:.0f}). "
+            if ec_ml == 0:
+                txt += "לא הוזרק דשן — בדוק שהאוטומציה של הדשן פעילה ושיש דשן בבקבוק."
+            else:
+                txt += f'הוזרקו {ec_ml} מ"ל דשן — בדוק שהבקבוק לא ריק.'
+            out.append(txt)
+
+    # 3. consumption spike (only when nothing above was said)
+    if not out:
+        if ph_ml_prior > 0 and ph_ml > ph_ml_prior * 1.5:
+            out.append(f'השבוע הוזרקו {ph_ml} מ"ל חומצה לעומת {ph_ml_prior} מ"ל בשבוע הקודם. '
+                       "אם לא היה שינוי במים או בצמחים, בדוק את כיול ה-pH.")
+        elif ec_ml_prior > 0 and ec_ml > ec_ml_prior * 1.5:
+            out.append(f'השבוע הוזרקו {ec_ml} מ"ל דשן לעומת {ec_ml_prior} מ"ל בשבוע הקודם. '
+                       "הצמחים גדלים ושותים יותר, או שיעד ה-EC גבוה מדי.")
+    return out[:2]
 
 
 def send_home_weekly_email(client_email, body_text, device_name=None):
@@ -1251,7 +1387,8 @@ def process_all_controllers():
                     settings=settings_home,
                     hourly_node=_hourly if isinstance(_hourly, dict) else {},
                     daily_node=data.get('daily', {}) if isinstance(data.get('daily'), dict) else {},
-                    device_name=settings_home.get('deviceName')
+                    device_name=settings_home.get('deviceName'),
+                    realtime=realtime,
                 )
                 send_home_weekly_email(owner_email, body_text, settings_home.get('deviceName'))
                 print(f"[{controller_id}] Home weekly report sent to {owner_email}")
